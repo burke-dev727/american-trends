@@ -105,14 +105,91 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Deploy to Azure Container Apps
+        env:
+          APP_NAME: ${{ vars.AZURE_CONTAINER_APP }}
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          IMAGE_REF: ${{ env.IMAGE }}:${{ github.sha }}
         run: |
-          az extension add --name containerapp --upgrade --only-show-errors
-          az containerapp update \
-            --name "${{ vars.AZURE_CONTAINER_APP }}" \
-            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
-            --image "$IMAGE:${{ github.sha }}" \
-            --output none
-          echo "Deployed to https://$(az containerapp show \
-            --name "${{ vars.AZURE_CONTAINER_APP }}" \
-            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
-            --query properties.configuration.ingress.fqdn --output tsv)"
+          set -euo pipefail
+          # az containerapp update crashes when properties.template.containers is null
+          # (TypeError: object of type 'NoneType' has no len()). Patch the image through ARM.
+          api="2025-01-01"
+          sub="$(az account show --query id --output tsv)"
+          base="https://management.azure.com/subscriptions/${sub}/resourceGroups/${RESOURCE_GROUP}/providers/Microsoft.App/containerApps/${APP_NAME}"
+          az rest --method get --only-show-errors --uri "${base}?api-version=${api}" > app.json
+          echo '{"value":[]}' > revisions.json
+          url="${base}/revisions?api-version=${api}"
+          while [ -n "$url" ]; do
+            az rest --method get --only-show-errors --uri "$url" > page.json
+            python3 - << 'PY'
+          import json
+          acc = json.load(open("revisions.json"))
+          page = json.load(open("page.json"))
+          acc["value"].extend(page.get("value") or [])
+          json.dump(acc, open("revisions.json", "w"))
+          open("next.txt", "w").write(page.get("nextLink") or "")
+          PY
+            url="$(cat next.txt)"
+          done
+          python3 - << 'PY'
+          import json
+          import os
+          import sys
+
+          app = json.load(open("app.json"))
+          revisions = json.load(open("revisions.json")).get("value") or []
+          image = os.environ["IMAGE_REF"]
+          repository = image.rsplit(":", 1)[0]
+
+          def template_of(resource):
+              return ((resource or {}).get("properties") or {}).get("template") or {}
+
+          def created(resource):
+              return ((resource or {}).get("properties") or {}).get("createdTime") or ""
+
+          template = template_of(app)
+          source = "the container app"
+          if not template.get("containers"):
+              usable = [revision for revision in revisions if template_of(revision).get("containers")]
+              active = [revision for revision in usable if (revision.get("properties") or {}).get("active")]
+              pool = active or usable
+              if not pool:
+                  sys.exit(
+                      "The container app has no container definition on the app or any revision. "
+                      "Recreate it in Azure, then rerun this workflow."
+                  )
+              revision = max(pool, key=created)
+              template = template_of(revision)
+              source = "revision " + (revision.get("name") or "(unnamed)")
+
+          containers = template["containers"]
+          def same_repository(current):
+              return current == repository or current.startswith((repository + ":", repository + "@"))
+
+          target = next(
+              (container for container in containers if same_repository(container.get("image") or "")),
+              containers[0] if len(containers) == 1 else None,
+          )
+          if target is None:
+              names = ", ".join(container.get("name") or "?" for container in containers)
+              sys.exit(f"Could not tell which container to update ({names}).")
+
+          previous = target.get("image") or "(none)"
+          target["image"] = image
+          template.pop("revisionSuffix", None)
+          json.dump({"properties": {"template": template}}, open("patch.json", "w"))
+          print(f"Updating container '{target.get('name')}' from {previous} to {image} using {source}.")
+          PY
+          az rest --method patch --only-show-errors --uri "${base}?api-version=${api}" --body @patch.json > updated.json
+          python3 - << 'PY'
+          import json
+          updated = json.load(open("updated.json"))
+          fqdn = (((updated.get("properties") or {}).get("configuration") or {}).get("ingress") or {}).get("fqdn")
+          if not fqdn:
+              app = json.load(open("app.json"))
+              fqdn = (((app.get("properties") or {}).get("configuration") or {}).get("ingress") or {}).get("fqdn")
+          if not fqdn:
+              raise SystemExit("Image update succeeded, but the container app has no ingress hostname.")
+          state = (updated.get("properties") or {}).get("provisioningState") or "unknown"
+          print(f"Deployed to https://{fqdn} (provisioning: {state})")
+          PY
