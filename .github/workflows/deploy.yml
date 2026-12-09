@@ -184,16 +184,24 @@ jobs:
           json.dump({"properties": {"template": template}}, open("patch.json", "w"))
           print(f"Updating container '{target.get('name')}' from {previous} to {image} using {source}.")
           PY
-          az rest --method patch --only-show-errors --uri "${base}?api-version=${api}" --body @patch.json > updated.json
+          az rest --method patch --only-show-errors --uri "${base}?api-version=${api}" --body @patch.json > patch-response.json
+          # A successful update can return 202 with an empty body. Read the app again for its hostname.
+          az rest --method get --only-show-errors --uri "${base}?api-version=${api}" > updated.json
           python3 - << 'PY'
           import json
-          updated = json.load(open("updated.json"))
-          fqdn = (((updated.get("properties") or {}).get("configuration") or {}).get("ingress") or {}).get("fqdn")
-          if not fqdn:
-              app = json.load(open("app.json"))
-              fqdn = (((app.get("properties") or {}).get("configuration") or {}).get("ingress") or {}).get("fqdn")
+
+          def load_json(path):
+              text = open(path, encoding="utf-8").read().strip()
+              if not text:
+                  return {}
+              return json.loads(text)
+
+          updated = load_json("updated.json")
+          app = load_json("app.json")
+          properties = updated.get("properties") or app.get("properties") or {}
+          fqdn = ((properties.get("configuration") or {}).get("ingress") or {}).get("fqdn")
           if not fqdn:
               raise SystemExit("Image update succeeded, but the container app has no ingress hostname.")
-          state = (updated.get("properties") or {}).get("provisioningState") or "unknown"
+          state = properties.get("provisioningState") or "unknown"
           print(f"Deployed to https://{fqdn} (provisioning: {state})")
           PY
